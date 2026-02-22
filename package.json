@@ -1,0 +1,18 @@
+{
+  "name": "p5-aruco",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "dist/p5.aruco.js",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "js-aruco2": "^2.0.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-basic-ssl": "^1.2.0",
+    "vite": "^5.0.10"
+  }
+}
