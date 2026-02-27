@@ -171,11 +171,10 @@ export class DebugDraw {
   
   // Draws all debug overlays (markers, board, blob, angles).
   drawAll(options = {}) {
-    const { markerData, board, blobDebug = null, angleDebug = null, scale = { x: 1, y: 1 } } = options;
+    const { markerData, board, blobDebug = null, scale = { x: 1, y: 1 } } = options;
     if (markerData && markerData.markers) this.drawMarkers(markerData.markers, scale);
     if (board) this.drawBoard(board, scale);
     if (blobDebug) this.drawBlob(blobDebug, scale);
-    if (angleDebug) this.drawAngles(angleDebug, scale);
   }
 
   // Draws red outlines, green origin squares, and blue ID labels for each marker.
@@ -301,75 +300,6 @@ export class DebugDraw {
     }
   }
   
-  // Draws filtered interior angles at each quad corner with arc + degree label,
-  // plus the reconstructed quad (same edges, smoothed angles).
-  drawAngles(angleDebug, scale = { x: 1, y: 1 }) {
-    const p = this._p;
-    const { corners, filtered, reconstructed } = angleDebug || {};
-    if (!corners || corners.length !== 4 || !filtered || filtered.length !== 4) return;
-
-    // --- Reconstructed quad (cyan, semi-transparent) ---
-    if (reconstructed && reconstructed.length === 4) {
-      p.stroke(0, 255, 220, 200);
-      p.strokeWeight(2.5);
-      p.noFill();
-      p.beginShape();
-      for (const c of reconstructed) {
-        p.vertex(c.x * scale.x, c.y * scale.y);
-      }
-      p.endShape(p.CLOSE);
-
-      // Corner dots on reconstructed quad
-      p.noStroke();
-      p.fill(0, 255, 220, 200);
-      for (const c of reconstructed) {
-        p.ellipse(c.x * scale.x, c.y * scale.y, 6, 6);
-      }
-    }
-
-    // --- Angle arcs + labels at original corners ---
-    const DEG = 180 / Math.PI;
-    const colors = [
-      [255, 100, 100], [100, 255, 100],
-      [100, 100, 255], [255, 255, 100]
-    ];
-    const arcR = 18;
-
-    for (let i = 0; i < 4; i++) {
-      const prev = corners[(i + 3) & 3];
-      const curr = corners[i];
-      const next = corners[(i + 1) & 3];
-      const cx = curr.x * scale.x;
-      const cy = curr.y * scale.y;
-
-      const a1 = Math.atan2((prev.y - curr.y) * scale.y, (prev.x - curr.x) * scale.x);
-      const a2 = Math.atan2((next.y - curr.y) * scale.y, (next.x - curr.x) * scale.x);
-
-      let start = a1, sweep = a2 - a1;
-      if (sweep < 0) sweep += 2 * Math.PI;
-      if (sweep > Math.PI) {
-        start = a2;
-        sweep = 2 * Math.PI - sweep;
-      }
-
-      const col = colors[i];
-      p.noFill();
-      p.stroke(col[0], col[1], col[2], 200);
-      p.strokeWeight(2);
-      p.arc(cx, cy, arcR * 2, arcR * 2, start, start + sweep);
-
-      const mid = start + sweep * 0.5;
-      const lx = cx + Math.cos(mid) * (arcR + 12);
-      const ly = cy + Math.sin(mid) * (arcR + 12);
-      const filtDeg = filtered[i] * DEG;
-      p.noStroke();
-      p.fill(col[0], col[1], col[2], 230);
-      p.textSize(9);
-      p.textAlign(p.CENTER, p.CENTER);
-      p.text(filtDeg.toFixed(1) + '°', lx, ly);
-    }
-  }
-
   // Draws the status panel (FPS, motion, tracking state, resolution info).
   drawStatusPanel(options = {}) {
     const p = this._p;

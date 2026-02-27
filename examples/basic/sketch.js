@@ -13,7 +13,10 @@ function setup() {
     videoBackground: 'canvas',
     showDebug: true,
     showVersion: true,
-    detectionConfig: { singleMarker: true, singleMarkerId: 42 }
+    detectionConfig: {
+      singleMarker: true,
+      singleMarkerId: 42,
+    }
   });
 }
 

@@ -45,6 +45,17 @@ export class ARProjection {
       cooldownMs: 250,
       lastUpdateMs: 0
     };
+    // Rotation/normal prior used to stabilize VP estimates.
+    this._rotStab = {
+      enabled: true,
+      alpha: 0.45,     // EMA on orientation basis vectors (higher = less smoothing)
+      r1: null,
+      r2: null,
+      r3: null,
+      vpGatePx: 40,    // base tolerance in px
+      vpGateScale: 0.6 // + markerSize * scale
+    };
+    this._priorRotationBlend = 0.0; // 0..1 blend final pose rotation toward prior
 
   }
 
@@ -144,6 +155,101 @@ export class ARProjection {
       y: (a1 * c2 - a2 * c1) / det
     };
   }
+
+  _projectVanishingFromDir(dir, f, cx, cy) {
+    if (!dir || !isFinite(dir.x) || !isFinite(dir.y) || !isFinite(dir.z)) return null;
+    if (Math.abs(dir.z) < 1e-5) return null;
+    return {
+      x: cx + f * (dir.x / dir.z),
+      y: cy + f * (dir.y / dir.z)
+    };
+  }
+
+  _blendVP(rawVp, predVp, markerSize) {
+    if (!predVp) return rawVp;
+    if (!rawVp) return predVp;
+    const dx = rawVp.x - predVp.x;
+    const dy = rawVp.y - predVp.y;
+    const dist = Math.hypot(dx, dy);
+    const gate = this._rotStab.vpGatePx + (markerSize || 0) * this._rotStab.vpGateScale;
+    const t = Math.min(1, Math.max(0, dist / Math.max(1, gate)));
+    const wPred = t * t; // farther from prediction => trust prediction more
+    return {
+      x: rawVp.x * (1 - wPred) + predVp.x * wPred,
+      y: rawVp.y * (1 - wPred) + predVp.y * wPred
+    };
+  }
+
+  _poseFromHomography(H, f, cx, cy) {
+    const invFx = 1 / f, invCx = -cx / f;
+    const invFy = 1 / f, invCy = -cy / f;
+    const B00 = invFx * H[0][0] + invCx * H[2][0];
+    const B01 = invFx * H[0][1] + invCx * H[2][1];
+    const B02 = invFx * H[0][2] + invCx * H[2][2];
+    const B10 = invFy * H[1][0] + invCy * H[2][0];
+    const B11 = invFy * H[1][1] + invCy * H[2][1];
+    const B12 = invFy * H[1][2] + invCy * H[2][2];
+    const B20 = H[2][0];
+    const B21 = H[2][1];
+    const B22 = H[2][2];
+
+    let b1x = B00, b1y = B10, b1z = B20;
+    let b2x = B01, b2y = B11, b2z = B21;
+    let b3x = B02, b3y = B12, b3z = B22;
+
+    const n1 = Math.hypot(b1x, b1y, b1z);
+    const n2 = Math.hypot(b2x, b2y, b2z);
+    const s = 1 / ((n1 + n2) * 0.5 || 1);
+    b1x *= s; b1y *= s; b1z *= s;
+    b2x *= s; b2y *= s; b2z *= s;
+    b3x *= s; b3y *= s; b3z *= s;
+
+    let nn = Math.hypot(b1x, b1y, b1z) || 1;
+    let r1x = b1x / nn, r1y = b1y / nn, r1z = b1z / nn;
+    const d12 = r1x * b2x + r1y * b2y + r1z * b2z;
+    let r2x = b2x - r1x * d12, r2y = b2y - r1y * d12, r2z = b2z - r1z * d12;
+    nn = Math.hypot(r2x, r2y, r2z) || 1;
+    r2x /= nn; r2y /= nn; r2z /= nn;
+    let r3x = r1y * r2z - r1z * r2y;
+    let r3y = r1z * r2x - r1x * r2z;
+    let r3z = r1x * r2y - r1y * r2x;
+    nn = Math.hypot(r3x, r3y, r3z) || 1;
+    r3x /= nn; r3y /= nn; r3z /= nn;
+
+    if (b3z < 0) {
+      r1x = -r1x; r1y = -r1y; r1z = -r1z;
+      r2x = -r2x; r2y = -r2y; r2z = -r2z;
+      r3x = -r3x; r3y = -r3y; r3z = -r3z;
+      b3x = -b3x; b3y = -b3y; b3z = -b3z;
+    }
+    return { r1x, r1y, r1z, r2x, r2y, r2z, r3x, r3y, r3z, b3x, b3y, b3z };
+  }
+
+  _updateRotationPrior(pose) {
+    const rs = this._rotStab;
+    if (!rs.enabled || !pose) return;
+    if (!rs.r1 || !rs.r2 || !rs.r3) {
+      rs.r1 = { x: pose.r1x, y: pose.r1y, z: pose.r1z };
+      rs.r2 = { x: pose.r2x, y: pose.r2y, z: pose.r2z };
+      rs.r3 = { x: pose.r3x, y: pose.r3y, z: pose.r3z };
+      return;
+    }
+    const a = Math.min(1, Math.max(0.01, rs.alpha));
+    rs.r1.x += a * (pose.r1x - rs.r1.x); rs.r1.y += a * (pose.r1y - rs.r1.y); rs.r1.z += a * (pose.r1z - rs.r1.z);
+    rs.r2.x += a * (pose.r2x - rs.r2.x); rs.r2.y += a * (pose.r2y - rs.r2.y); rs.r2.z += a * (pose.r2z - rs.r2.z);
+    // Re-orthonormalize basis from smoothed r1/r2.
+    let n1 = Math.hypot(rs.r1.x, rs.r1.y, rs.r1.z) || 1;
+    rs.r1.x /= n1; rs.r1.y /= n1; rs.r1.z /= n1;
+    const d12 = rs.r1.x * rs.r2.x + rs.r1.y * rs.r2.y + rs.r1.z * rs.r2.z;
+    rs.r2.x -= rs.r1.x * d12; rs.r2.y -= rs.r1.y * d12; rs.r2.z -= rs.r1.z * d12;
+    let n2 = Math.hypot(rs.r2.x, rs.r2.y, rs.r2.z) || 1;
+    rs.r2.x /= n2; rs.r2.y /= n2; rs.r2.z /= n2;
+    rs.r3.x = rs.r1.y * rs.r2.z - rs.r1.z * rs.r2.y;
+    rs.r3.y = rs.r1.z * rs.r2.x - rs.r1.x * rs.r2.z;
+    rs.r3.z = rs.r1.x * rs.r2.y - rs.r1.y * rs.r2.x;
+    let n3 = Math.hypot(rs.r3.x, rs.r3.y, rs.r3.z) || 1;
+    rs.r3.x /= n3; rs.r3.y /= n3; rs.r3.z /= n3;
+  }
   
   // Applies the AR pose to a p5 WEBGL graphics context (homography → R|t decomposition).
   // After calling, draw your 3D content with origin at marker center, ±100 units.
@@ -168,13 +274,54 @@ export class ARProjection {
 
     // Estimate focal length from orthogonal vanishing points:
     //   f² = -((v1 - c) · (v2 - c))
+    // First, derive a rotation prior from current corners and previous focal.
+    const H = this._computeHomography(_MARKER_SRC_PLANE, [tl, tr, br, bl]);
+    if (!H) return false;
+    const fPrior = (this._focal.value != null && isFinite(this._focal.value))
+      ? this._focal.value
+      : (g.height * 0.866);
+    const posePrior = this._poseFromHomography(H, fPrior, cx, cy);
+    this._updateRotationPrior(posePrior);
+
+    const rawHoriz = transform._horizVP ? { x: transform._horizVP.x, y: transform._horizVP.y } : null;
+    const rawVert = transform._vertVP ? { x: transform._vertVP.x, y: transform._vertVP.y } : null;
+    let vpHoriz = rawHoriz;
+    let vpVert = rawVert;
+    let predH = null;
+    let predV = null;
+    let distH = null;
+    let distV = null;
+    let gatePx = null;
+    if (this._rotStab.r1 && this._rotStab.r2) {
+      predH = this._projectVanishingFromDir(this._rotStab.r1, fPrior, cx, cy);
+      predV = this._projectVanishingFromDir(this._rotStab.r2, fPrior, cx, cy);
+      gatePx = this._rotStab.vpGatePx + (transform.markerSize || 0) * this._rotStab.vpGateScale;
+      if (rawHoriz && predH) distH = Math.hypot(rawHoriz.x - predH.x, rawHoriz.y - predH.y);
+      if (rawVert && predV) distV = Math.hypot(rawVert.x - predV.x, rawVert.y - predV.y);
+      vpHoriz = this._blendVP(vpHoriz, predH, transform.markerSize);
+      vpVert = this._blendVP(vpVert, predV, transform.markerSize);
+      transform._horizVP = vpHoriz;
+      transform._vertVP = vpVert;
+    }
+    transform._vpRawHoriz = rawHoriz;
+    transform._vpRawVert = rawVert;
+    transform._vpPredHoriz = predH;
+    transform._vpPredVert = predV;
+    transform._vpBlendGatePx = gatePx;
+    transform._vpRawPredDistH = distH;
+    transform._vpRawPredDistV = distV;
+    transform._rotPoseNormal = posePrior ? { x: posePrior.r3x, y: posePrior.r3y, z: posePrior.r3z } : null;
+    transform._rotPriorNormal = (this._rotStab.r3 && isFinite(this._rotStab.r3.x))
+      ? { x: this._rotStab.r3.x, y: this._rotStab.r3.y, z: this._rotStab.r3.z }
+      : null;
+
     let f = null;
     let fValid = false;
-    if (transform._horizVP && transform._vertVP) {
-      const vx1 = transform._horizVP.x - cx;
-      const vy1 = transform._horizVP.y - cy;
-      const vx2 = transform._vertVP.x - cx;
-      const vy2 = transform._vertVP.y - cy;
+    if (vpHoriz && vpVert) {
+      const vx1 = vpHoriz.x - cx;
+      const vy1 = vpHoriz.y - cy;
+      const vx2 = vpVert.x - cx;
+      const vy2 = vpVert.y - cy;
       const f2 = -(vx1 * vx2 + vy1 * vy2);
       if (isFinite(f2) && f2 > 1) {
         f = Math.sqrt(f2);
@@ -220,53 +367,32 @@ export class ARProjection {
     g.perspective(fovy, g.width / g.height, nearPlane, farPlane);
     g.camera(0, 0, 0, 0, 0, -1, 0, 1, 0);
 
-    // Homography: marker plane (±100 units) → screen pixels
-    const H = this._computeHomography(_MARKER_SRC_PLANE, [tl, tr, br, bl]);
-    if (!H) return false;
+    const pose = this._poseFromHomography(H, fUsed, cx, cy);
+    if (!pose) return false;
+    let { r1x, r1y, r1z, r2x, r2y, r2z, r3x, r3y, r3z, b3x, b3y, b3z } = pose;
 
-    // Inline K⁻¹ * H (avoids intermediate array allocation)
-    const invFx = 1 / fUsed, invCx = -cx / fUsed;
-    const invFy = 1 / fUsed, invCy = -cy / fUsed;
-    const B00 = invFx * H[0][0] + invCx * H[2][0];
-    const B01 = invFx * H[0][1] + invCx * H[2][1];
-    const B02 = invFx * H[0][2] + invCx * H[2][2];
-    const B10 = invFy * H[1][0] + invCy * H[2][0];
-    const B11 = invFy * H[1][1] + invCy * H[2][1];
-    const B12 = invFy * H[1][2] + invCy * H[2][2];
-    const B20 = H[2][0];
-    const B21 = H[2][1];
-    const B22 = H[2][2];
+    // Optional final rotation blend toward the smoothed prior basis.
+    const rb = Math.max(0, Math.min(1, Number(this._priorRotationBlend) || 0));
+    if (rb > 0 && this._rotStab && this._rotStab.r1 && this._rotStab.r2 && this._rotStab.r3) {
+      r1x = (1 - rb) * r1x + rb * this._rotStab.r1.x;
+      r1y = (1 - rb) * r1y + rb * this._rotStab.r1.y;
+      r1z = (1 - rb) * r1z + rb * this._rotStab.r1.z;
+      r2x = (1 - rb) * r2x + rb * this._rotStab.r2.x;
+      r2y = (1 - rb) * r2y + rb * this._rotStab.r2.y;
+      r2z = (1 - rb) * r2z + rb * this._rotStab.r2.z;
 
-    let b1x = B00, b1y = B10, b1z = B20;
-    let b2x = B01, b2y = B11, b2z = B21;
-    let b3x = B02, b3y = B12, b3z = B22;
-
-    const n1 = Math.hypot(b1x, b1y, b1z);
-    const n2 = Math.hypot(b2x, b2y, b2z);
-    const s = 1 / ((n1 + n2) * 0.5 || 1);
-    b1x *= s; b1y *= s; b1z *= s;
-    b2x *= s; b2y *= s; b2z *= s;
-    b3x *= s; b3y *= s; b3z *= s;
-
-    // Gram-Schmidt orthonormalization (all inline scalars)
-    let nn = Math.hypot(b1x, b1y, b1z) || 1;
-    let r1x = b1x / nn, r1y = b1y / nn, r1z = b1z / nn;
-    const d12 = r1x * b2x + r1y * b2y + r1z * b2z;
-    let r2x = b2x - r1x * d12, r2y = b2y - r1y * d12, r2z = b2z - r1z * d12;
-    nn = Math.hypot(r2x, r2y, r2z) || 1;
-    r2x /= nn; r2y /= nn; r2z /= nn;
-    let r3x = r1y * r2z - r1z * r2y;
-    let r3y = r1z * r2x - r1x * r2z;
-    let r3z = r1x * r2y - r1y * r2x;
-    nn = Math.hypot(r3x, r3y, r3z) || 1;
-    r3x /= nn; r3y /= nn; r3z /= nn;
-
-    // Ensure marker is in front of camera (t.z > 0 in CV coords)
-    if (b3z < 0) {
-      r1x = -r1x; r1y = -r1y; r1z = -r1z;
-      r2x = -r2x; r2y = -r2y; r2z = -r2z;
-      r3x = -r3x; r3y = -r3y; r3z = -r3z;
-      b3x = -b3x; b3y = -b3y; b3z = -b3z;
+      // Re-orthonormalize blended rotation basis.
+      let n1 = Math.hypot(r1x, r1y, r1z) || 1;
+      r1x /= n1; r1y /= n1; r1z /= n1;
+      const d12 = r1x * r2x + r1y * r2y + r1z * r2z;
+      r2x -= r1x * d12; r2y -= r1y * d12; r2z -= r1z * d12;
+      let n2 = Math.hypot(r2x, r2y, r2z) || 1;
+      r2x /= n2; r2y /= n2; r2z /= n2;
+      r3x = r1y * r2z - r1z * r2y;
+      r3y = r1z * r2x - r1x * r2z;
+      r3z = r1x * r2y - r1y * r2x;
+      let n3 = Math.hypot(r3x, r3y, r3z) || 1;
+      r3x /= n3; r3y /= n3; r3z /= n3;
     }
 
     // CV → p5 coords (flip Z), then apply model matrix

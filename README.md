@@ -8,7 +8,8 @@ Follows the [p5.js addon library pattern](https://p5js.org/contribute/creating_l
 
 - Single or multi-marker ArUco tracking (4×4 dictionary, IDs 0–49)
 - Perspective-correct 3D pose from homography + vanishing-point focal estimation
-- Adaptive smoothing — locked tight when static, responsive when moving
+- Sub-pixel corner refinement (`cornerRefine.mode: 'subPix'`) enabled by default
+- Raw-corner pose path by default, with optional prior rotation blend
 - Blob fallback (tracks a dark feature inside the marker when ArUco is briefly lost)
 - Scene initialization (requires marker close-up to learn focal length before rendering)
 
@@ -71,12 +72,14 @@ ar = initAR({
   fullscreenOnTap: true,        // auto fullscreen on mobile tap
   showDebug: false,
   showVersion: false,            // version label in bottom-right
+  priorRotationBlend: 0.8,       // blend solved rotation toward prior (0..1)
   detectionConfig: {
     singleMarker: true,          // true → only singleMarkerId | false → any 4x4_50 marker
-    singleMarkerId: 60,          // tracked marker ID when singleMarker is true
+    singleMarkerId: 42,          // tracked marker ID when singleMarker is true
     processWidth: 480,
     processHeight: 480,
-    camera: { captureWidth: 720, captureHeight: 720, frameRate: 30, preferWideAngle: true },
+    camera: { captureWidth: 720, captureHeight: 720, frameRate: 30 },
+    cornerRefine: { mode: 'subPix' },
     blobFallback: { enabled: true, radiusScale: 0.8 },
     sceneInit: { enabled: true, learnMs: 1200 }
   }
@@ -136,29 +139,14 @@ Open https://localhost:5173 — point the camera at an ArUco 4×4 marker (ID 42 
                          │ raw corners (4 points)
                          ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Adaptive Smoothing  (session.js)                           │
-│                                                             │
-│  Raw corners → quad geometry (angles, edges, heading, center)│
-│                                                             │
-│  ┌─ Angles ──────── 1€ filter (fixed cutoff, 0.3·sf) ────┐ │
-│  ├─ Edges ───────── 1€ filter (gated + beta=0.5) ────────┤ │
-│  ├─ Heading ─────── 1€ filter (gated, beta=0) ───────────┤ │
-│  └─ Center ──────── 1€ filter (speed-adaptive, β=1.5) ───┘ │
-│                                                             │
-│  Gate signal: angleDelta (raw frame-to-frame angle change)  │
-│  → asymmetric EMA → shapeCutoff (locked ↔ responsive)      │
-│                                                             │
-│  Smoothed geometry → reconstructed quad (4 corners)         │
-└──────────────────────────┬──────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
 │  Projection  (projection.js)                                │
 │                                                             │
-│  1. Vanishing points from smoothed quad edge pairs          │
-│  2. Focal length from orthogonal VP constraint              │
-│  3. Homography (DLT) → rotation R + translation t           │
-│  4. Apply to p5 camera matrix → 3D scene is locked to marker│
+│  1. Corners optionally refined (subPix / edgeLines / none)  │
+│  2. Vanishing points from marker edge pairs                 │
+│  3. Focal length from orthogonal VP constraint              │
+│  4. Homography (DLT) → rotation R + translation t           │
+│  5. Optional rotation-prior blend (priorRotationBlend)      │
+│  6. Apply to p5 camera matrix → 3D scene is locked to marker│
 └──────────────────────────┬──────────────────────────────────┘
                            │
                            ▼

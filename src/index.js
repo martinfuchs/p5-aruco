@@ -32,15 +32,28 @@ const DEFAULT_OPTIONS = {
   detectionConfig: {
     processWidth: 480,
     processHeight: 480,
-    camera: { captureWidth: 720, captureHeight: 720, frameRate: 30, preferWideAngle: true },
+    camera: { captureWidth: 720, captureHeight: 720, frameRate: 30 },
     singleMarker: true,
     singleMarkerId: 42,
     tracker: { maxHammingDistance: 1, useVideoFrameCallback: true },
     blobFallback: { enabled: true, radiusScale: 0.8 },
-    detectionTimeout: { hideAfterMs: 350, minSizePx: 50 },
+    cornerRefine: {
+      mode: 'subPix',
+      samples: 9,
+      searchPx: 3,
+      probePx: 1.5,
+      maxMovePx: 4,
+      minSizePx: 0,
+      minEdgeScore: 8,
+      subpixWin: 3,
+      subpixIters: 6,
+      subpixEps: 0.02
+    },
+    detectionTimeout: { hideAfterMs: 350, minSizePx: 20 },
     sceneInit: { enabled: true, startFrac: 0.40, learnFrac: 0.20, learnMs: 1200, minSamples: 10 }
   },
   clipping: { near: 100, far: 10000 },
+  priorRotationBlend: 0.8,   // 0..1, blends final pose rotation toward prior
   continuousFovUpdate: false,
   motionBlur: {
     enabled: false,
@@ -64,6 +77,7 @@ function mergeOptions(base, over) {
   out.detectionConfig.tracker = { ...(dcB.tracker || {}), ...(dcO.tracker || {}) };
   out.detectionConfig.camera = { ...(dcB.camera || {}), ...(dcO.camera || {}) };
   out.detectionConfig.blobFallback = { ...(dcB.blobFallback || {}), ...(dcO.blobFallback || {}) };
+  out.detectionConfig.cornerRefine = { ...(dcB.cornerRefine || {}), ...(dcO.cornerRefine || {}) };
   out.detectionConfig.detectionTimeout = { ...(dcB.detectionTimeout || {}), ...(dcO.detectionTimeout || {}) };
   out.detectionConfig.sceneInit = { ...(dcB.sceneInit || {}), ...(dcO.sceneInit || {}) };
   out.clipping = { ...(base.clipping || {}), ...(over.clipping || {}) };

@@ -5,7 +5,7 @@ import { SingleMarkerBoard } from './board.js';
 import { MarkerTracker } from './tracker.js';
 import { ARProjection } from './projection.js';
 import { DebugDraw, DebugGraph, DebugLogger } from './debug.js';
-import { _quadCenter, _quadMarkerSize, _quadAngles, _quadGeometry, _reconstructQuad, _findDarkBlobInCircle, OneEuroFilter, stopCamera } from './utils.js';
+import { _quadCenter, _quadMarkerSize, _findDarkBlobInCircle, stopCamera } from './utils.js';
 
 // High-level session that orchestrates the full AR pipeline:
 // camera → marker detection → board tracking → projection → debug drawing.
@@ -34,30 +34,6 @@ export class ARP5Session {
     this._detectionTimeout = { hideAfterMs: 500, minSizePx: 50, lastSeenMs: 0 };
     this._lastValidCorners = null;
 
-    // Quad geometry smoothing.
-    // Angles get a moderate 1€ filter. Edge lengths, heading, and center
-    // use adaptive cutoff gated by the angle-change rate: when perspective
-    // is static they lock tight (no jitter); when it changes they follow.
-    const aOpts = { minCutoff: 0.3, beta: 0.01, dCutoff: 1.0 };
-    const gOpts = { minCutoff: 0.01, beta: 0.0, dCutoff: 1.0 };
-    const cOpts = { minCutoff: 0.01, beta: 1.5, dCutoff: 1.0 };
-    this._angleFilters = [
-      new OneEuroFilter(aOpts), new OneEuroFilter(aOpts),
-      new OneEuroFilter(aOpts), new OneEuroFilter(aOpts)
-    ];
-    this._edgeFilters = [
-      new OneEuroFilter(gOpts), new OneEuroFilter(gOpts),
-      new OneEuroFilter(gOpts), new OneEuroFilter(gOpts)
-    ];
-    this._headingFilter = new OneEuroFilter(gOpts);
-    this._centerFilters = [new OneEuroFilter(cOpts), new OneEuroFilter(cOpts)];
-    this._filteredAngles = null;
-    this._rawAngles = null;
-    this._prevFilteredAngles = null;
-    this._prevArucoSize = 0;
-    this._prevRawCenter = null;
-    this._smoothedMotionDelta = 0;
-
     // Scene init: require marker to be close, learn FOV, then lock.
     this._sceneInit = {
       enabled: false,
@@ -78,6 +54,18 @@ export class ARP5Session {
 
     // Near/far clipping planes
     this._clipping = { near: 1, far: 10000 };
+    this._cornerRefine = {
+      mode: 'none', // 'none' | 'edgeLines' | 'subPix'
+      samples: 9,
+      searchPx: 3,
+      probePx: 1.5,
+      maxMovePx: 4,
+      minSizePx: 0,
+      minEdgeScore: 8,
+      subpixWin: 3,
+      subpixIters: 6,
+      subpixEps: 0.02
+    };
 
     this._config = options;
 
@@ -94,7 +82,6 @@ export class ARP5Session {
     this.actualVideoHeight = 480;
     this._cameraStartTimer = null;
     this._lastCaptureRequest = null;
-    this._wideAngle = null;
 
     // Pipeline components
     this.tracker = null;
@@ -134,13 +121,16 @@ export class ARP5Session {
     this._freezeARUntilMs = 0;
     this._freezeARHoldMs = 450;
     this._cameraRestarting = false;
+    this._stableViewport = null;
 
     this._onResize = () => {
       if (!this.autoResize) return;
-      if (typeof this.p.resizeCanvas === 'function') {
-        const { width, height } = this._getViewportSize();
+      const { width, height } = this._getViewportSize();
+      const sizeChanged = !(this.p && this.p.width === width && this.p.height === height);
+      if (sizeChanged && typeof this.p.resizeCanvas === 'function') {
         this.p.resizeCanvas(width, height);
       }
+      if (!sizeChanged) return;
       this._applyCanvasCssRotation();
       if (!this._useMainWebGL) this._recreateGraphics();
       this._recreateDebugGraphics();
@@ -163,15 +153,37 @@ export class ARP5Session {
 
   // Returns viewport size (handles mobile address-bar quirks via visualViewport).
   _getViewportSize() {
+    let w = null;
+    let h = null;
     try {
       const vv = (typeof window !== 'undefined') ? window.visualViewport : null;
-      const w = vv && isFinite(vv.width) ? Math.round(vv.width) : null;
-      const h = vv && isFinite(vv.height) ? Math.round(vv.height) : null;
-      if (w && h) return { width: w, height: h };
+      w = vv && isFinite(vv.width) ? Math.round(vv.width) : null;
+      h = vv && isFinite(vv.height) ? Math.round(vv.height) : null;
     } catch {}
-    const w = (this.p && isFinite(this.p.windowWidth)) ? Math.round(this.p.windowWidth) : Math.round(window.innerWidth || 0);
-    const h = (this.p && isFinite(this.p.windowHeight)) ? Math.round(this.p.windowHeight) : Math.round(window.innerHeight || 0);
-    return { width: Math.max(1, w), height: Math.max(1, h) };
+    if (!(w && h)) {
+      w = (this.p && isFinite(this.p.windowWidth)) ? Math.round(this.p.windowWidth) : Math.round(window.innerWidth || 0);
+      h = (this.p && isFinite(this.p.windowHeight)) ? Math.round(this.p.windowHeight) : Math.round(window.innerHeight || 0);
+    }
+    const current = { width: Math.max(1, w), height: Math.max(1, h) };
+
+    // Mobile browsers can emit transient viewport changes (address bar show/hide),
+    // which causes visible full-frame jumps. Keep size stable unless change is major.
+    const prev = this._stableViewport;
+    if (!prev) {
+      this._stableViewport = current;
+      return current;
+    }
+    const prevLandscape = prev.width >= prev.height;
+    const curLandscape = current.width >= current.height;
+    const orientationChanged = prevLandscape !== curLandscape;
+    const dw = Math.abs(current.width - prev.width) / Math.max(1, prev.width);
+    const dh = Math.abs(current.height - prev.height) / Math.max(1, prev.height);
+    const significantChange = orientationChanged || dw > 0.18 || dh > 0.18;
+    if (significantChange) {
+      this._stableViewport = current;
+      return current;
+    }
+    return prev;
   }
 
   // Builds getUserMedia constraints from camera config.
@@ -300,33 +312,6 @@ export class ARP5Session {
         ? camCfg.frameRate : (this.renderFps || null),
       zoom: (typeof camCfg.zoom === 'number' && isFinite(camCfg.zoom)) ? camCfg.zoom : null
     };
-    const preferWide =
-      camCfg.preferWideAngle ??
-      camCfg.preferWide ??
-      camCfg.wideAngle ??
-      false;
-    const labelRegex =
-      camCfg.wideLabelRegex ??
-      camCfg.wideAngleLabelRegex ??
-      '(ultra\\s*wide|ultrawide|0\\.5\\s*x|0,5\\s*x|wide\\s*angle|wide)';
-    if (preferWide) {
-      this._wideAngle = {
-        enabled: true,
-        tried: false,
-        attempts: 0,
-        maxAttempts: 6,
-        retryMs: 800,
-        timer: null,
-        labelRegex
-      };
-    } else {
-      // keep existing state if already enabled elsewhere, unless explicitly disabled
-      if (this._wideAngle && this._wideAngle.timer) {
-        try { clearTimeout(this._wideAngle.timer); } catch {}
-      }
-      this._wideAngle = null;
-    }
-
     // Single-marker configuration
     this.singleMarkerId =
       (typeof detectionConfig.singleMarkerId === 'number' ? detectionConfig.singleMarkerId : null) ??
@@ -370,6 +355,22 @@ export class ARP5Session {
       }
     }
 
+    // Optional corner refinement using edge-aligned image gradients.
+    const crCfg = detectionConfig.cornerRefine || {};
+    if (this._cornerRefine) {
+      const mode = String(crCfg.mode ?? this._cornerRefine.mode).toLowerCase();
+      this._cornerRefine.mode = (mode === 'edgelines') ? 'edgeLines' : (mode === 'subpix' ? 'subPix' : 'none');
+      if (typeof crCfg.samples === 'number' && isFinite(crCfg.samples)) this._cornerRefine.samples = Math.max(3, Math.floor(crCfg.samples));
+      if (typeof crCfg.searchPx === 'number' && isFinite(crCfg.searchPx)) this._cornerRefine.searchPx = Math.max(1, crCfg.searchPx);
+      if (typeof crCfg.probePx === 'number' && isFinite(crCfg.probePx)) this._cornerRefine.probePx = Math.max(0.5, crCfg.probePx);
+      if (typeof crCfg.maxMovePx === 'number' && isFinite(crCfg.maxMovePx)) this._cornerRefine.maxMovePx = Math.max(1, crCfg.maxMovePx);
+      if (typeof crCfg.minSizePx === 'number' && isFinite(crCfg.minSizePx)) this._cornerRefine.minSizePx = Math.max(0, crCfg.minSizePx);
+      if (typeof crCfg.minEdgeScore === 'number' && isFinite(crCfg.minEdgeScore)) this._cornerRefine.minEdgeScore = Math.max(0, crCfg.minEdgeScore);
+      if (typeof crCfg.subpixWin === 'number' && isFinite(crCfg.subpixWin)) this._cornerRefine.subpixWin = Math.max(1, Math.floor(crCfg.subpixWin));
+      if (typeof crCfg.subpixIters === 'number' && isFinite(crCfg.subpixIters)) this._cornerRefine.subpixIters = Math.max(1, Math.floor(crCfg.subpixIters));
+      if (typeof crCfg.subpixEps === 'number' && isFinite(crCfg.subpixEps)) this._cornerRefine.subpixEps = Math.max(1e-4, crCfg.subpixEps);
+    }
+
     // Detection timeout
     const dtCfg = detectionConfig.detectionTimeout || {};
     if (typeof dtCfg.hideAfterMs === 'number' && isFinite(dtCfg.hideAfterMs) && dtCfg.hideAfterMs >= 0) {
@@ -399,6 +400,10 @@ export class ARP5Session {
     this._continuousFovUpdate = !!(options.continuousFovUpdate ?? this._continuousFovUpdate ?? false);
     if (this.arProjection && this.arProjection._focal) {
       this.arProjection._focal.continuousUpdate = this._continuousFovUpdate;
+    }
+    if (this.arProjection) {
+      const b = Number(options.priorRotationBlend ?? 0);
+      this.arProjection._priorRotationBlend = Math.max(0, Math.min(1, isFinite(b) ? b : 0));
     }
 
     this.showDebug = options.showDebug ?? true;
@@ -443,17 +448,6 @@ export class ARP5Session {
       this._blobFallback.usingFallback = false;
       this._blobFallback.debug = null;
     }
-    if (this._angleFilters) this._angleFilters.forEach(f => f.reset());
-    if (this._edgeFilters) this._edgeFilters.forEach(f => f.reset());
-    if (this._headingFilter) this._headingFilter.reset();
-    if (this._centerFilters) this._centerFilters.forEach(f => f.reset());
-    this._filteredAngles = null;
-    this._rawAngles = null;
-    this._prevFilteredAngles = null;
-    this._prevArucoSize = 0;
-    this._prevRawCenter = null;
-    this._smoothedMotionDelta = 0;
-    this._reconstructedQuad = null;
     if (this.videoReady) this._initTracker();
   }
 
@@ -470,105 +464,6 @@ export class ARP5Session {
     this.video = null;
     this.videoReady = false;
     this._lastCaptureRequest = null;
-    if (this._wideAngle && this._wideAngle.timer) {
-      try { clearTimeout(this._wideAngle.timer); } catch {}
-      this._wideAngle.timer = null;
-    }
-  }
-
-  // Enables automatic wide-angle camera selection (best-effort, device-label based).
-  enableWideAngleCameraAutoSelect(options = {}) {
-    const labelRegex = options.labelRegex ?? options.wideLabelRegex ?? '(ultra\\s*wide|ultrawide|0\\.5\\s*x|0,5\\s*x|wide\\s*angle|wide)';
-    const retryMs = Math.max(200, Number(options.retryMs ?? 800));
-    const maxAttempts = Math.max(1, Number(options.maxAttempts ?? 6));
-    if (this._wideAngle && this._wideAngle.timer) {
-      try { clearTimeout(this._wideAngle.timer); } catch {}
-    }
-    this._wideAngle = {
-      enabled: true,
-      tried: false,
-      attempts: 0,
-      maxAttempts,
-      retryMs,
-      timer: null,
-      labelRegex
-    };
-  }
-
-  disableWideAngleCameraAutoSelect() {
-    if (this._wideAngle && this._wideAngle.timer) {
-      try { clearTimeout(this._wideAngle.timer); } catch {}
-    }
-    this._wideAngle = null;
-  }
-
-  async _trySelectWideAngleCameraOnce() {
-    const st = this._wideAngle;
-    if (!st || !st.enabled) return false;
-    if (this.cameraConfig && this.cameraConfig.deviceId) {
-      // User already pinned a camera; don't override.
-      st.tried = true;
-      return false;
-    }
-
-    const devices = await this.getVideoInputDevices();
-    if (!devices || !devices.length) return false;
-    const labels = devices.map(d => (d && typeof d.label === 'string') ? d.label : '').filter(Boolean);
-    // Without labels we can't reliably pick a wide camera.
-    if (!labels.length) return false;
-
-    const re =
-      (st.labelRegex instanceof RegExp) ? st.labelRegex :
-      (typeof st.labelRegex === 'string') ? new RegExp(st.labelRegex, 'i') :
-      null;
-    if (!re) return false;
-
-    const score = (label = '') => {
-      const s = String(label).toLowerCase();
-      let sc = 0;
-      if (/front|user|selfie/.test(s)) sc -= 50;
-      if (/back|rear|environment/.test(s)) sc += 2;
-      if (/ultra/.test(s)) sc += 4;
-      if (/0\.5|0,5|0\.6|0,6/.test(s)) sc += 4;
-      if (/wide/.test(s)) sc += 2;
-      if (/tele|zoom|2x|3x|5x/.test(s)) sc -= 2;
-      return sc;
-    };
-
-    const candidates = devices
-      .filter(d => d && d.deviceId && typeof d.label === 'string' && re.test(d.label))
-      .map(d => ({ ...d, _score: score(d.label) }))
-      .sort((a, b) => b._score - a._score);
-
-    const best = candidates[0];
-    if (!best || !best.deviceId) return false;
-
-    st.tried = true;
-    await this.setCameraDevice(best.deviceId);
-    return true;
-  }
-
-  _scheduleWideAngleAttempt() {
-    const st = this._wideAngle;
-    if (!st || !st.enabled) return;
-    if (st.tried) return;
-    if (st.attempts >= st.maxAttempts) {
-      st.tried = true;
-      return;
-    }
-    st.attempts++;
-    if (st.timer) {
-      try { clearTimeout(st.timer); } catch {}
-      st.timer = null;
-    }
-    st.timer = setTimeout(async () => {
-      try {
-        const ok = await this._trySelectWideAngleCameraOnce();
-        if (!ok) this._scheduleWideAngleAttempt();
-      } catch {
-        this._scheduleWideAngleAttempt();
-      }
-    }, st.retryMs);
   }
 
   // Creates the video capture element and starts the camera stream.
@@ -598,7 +493,6 @@ export class ARP5Session {
         this.videoReady = true;
         this.errorMsg = null;
         this._initTracker();
-        this._scheduleWideAngleAttempt();
       }, 200);
     });
 
@@ -692,9 +586,6 @@ export class ARP5Session {
       }
 
       try { if (oldStream) stopCamera(oldStream); } catch {}
-      if (startTracker) {
-        this._scheduleWideAngleAttempt();
-      }
       return true;
     } catch (err) {
       this.errorMsg = err?.message || String(err);
@@ -733,17 +624,6 @@ export class ARP5Session {
       this._blobFallback.usingFallback = false;
       this._blobFallback.debug = null;
     }
-    if (this._angleFilters) this._angleFilters.forEach(f => f.reset());
-    if (this._edgeFilters) this._edgeFilters.forEach(f => f.reset());
-    if (this._headingFilter) this._headingFilter.reset();
-    if (this._centerFilters) this._centerFilters.forEach(f => f.reset());
-    this._filteredAngles = null;
-    this._rawAngles = null;
-    this._prevFilteredAngles = null;
-    this._prevArucoSize = 0;
-    this._prevRawCenter = null;
-    this._smoothedMotionDelta = 0;
-    this._reconstructedQuad = null;
 
     if (this.video && this.video.elt && !this._cameraRestarting) {
       this._restartVideoStreamInPlace().then((ok) => {
@@ -1131,10 +1011,7 @@ export class ARP5Session {
       markerData: this.markerData,
       board: this.board,
       scale: { x: scaleX, y: scaleY },
-      blobDebug: this._blobFallback ? this._blobFallback.debug : null,
-      angleDebug: (this._filteredAngles && this.board && this.board.boardCorners)
-        ? { corners: this.board.boardCorners, raw: this._rawAngles, filtered: this._filteredAngles, reconstructed: this._reconstructedQuad }
-        : null
+      blobDebug: this._blobFallback ? this._blobFallback.debug : null
     });
     p2d.pop();
 
@@ -1199,7 +1076,20 @@ export class ARP5Session {
       if (m && m.corners && m.corners.length === 4) rawCorners = m.corners;
     }
 
-    const row = { t: nowMs };
+    const row = {
+      t: nowMs,
+      vp_raw_h_x: NaN, vp_raw_h_y: NaN,
+      vp_raw_v_x: NaN, vp_raw_v_y: NaN,
+      vp_pred_h_x: NaN, vp_pred_h_y: NaN,
+      vp_pred_v_x: NaN, vp_pred_v_y: NaN,
+      vp_used_h_x: NaN, vp_used_h_y: NaN,
+      vp_used_v_x: NaN, vp_used_v_y: NaN,
+      vp_raw_pred_dist_h: NaN,
+      vp_raw_pred_dist_v: NaN,
+      vp_blend_gate_px: NaN,
+      rot_pose_n_x: NaN, rot_pose_n_y: NaN, rot_pose_n_z: NaN,
+      rot_prior_n_x: NaN, rot_prior_n_y: NaN, rot_prior_n_z: NaN,
+    };
     if (rawCorners) {
       for (let i = 0; i < 4; i++) {
         const c = rawCorners[i];
@@ -1226,136 +1116,288 @@ export class ARP5Session {
       row['focal_px'] = foc.value;
       row['fov_locked'] = foc.locked ? 1 : 0;
     }
+    const tr = this._lastTransform
+      || (this.arProjection && this.arProjection.getLastAppliedTransform && this.arProjection.getLastAppliedTransform())
+      || null;
+    if (tr) {
+      const rawH = tr._vpRawHoriz;
+      const rawV = tr._vpRawVert;
+      const predH = tr._vpPredHoriz;
+      const predV = tr._vpPredVert;
+      const usedH = tr._horizVP;
+      const usedV = tr._vertVP;
+      const nPose = tr._rotPoseNormal;
+      const nPrior = tr._rotPriorNormal;
+      if (rawH) { row['vp_raw_h_x'] = rawH.x; row['vp_raw_h_y'] = rawH.y; }
+      if (rawV) { row['vp_raw_v_x'] = rawV.x; row['vp_raw_v_y'] = rawV.y; }
+      if (predH) { row['vp_pred_h_x'] = predH.x; row['vp_pred_h_y'] = predH.y; }
+      if (predV) { row['vp_pred_v_x'] = predV.x; row['vp_pred_v_y'] = predV.y; }
+      if (usedH) { row['vp_used_h_x'] = usedH.x; row['vp_used_h_y'] = usedH.y; }
+      if (usedV) { row['vp_used_v_x'] = usedV.x; row['vp_used_v_y'] = usedV.y; }
+      if (isFinite(tr._vpRawPredDistH)) row['vp_raw_pred_dist_h'] = tr._vpRawPredDistH;
+      if (isFinite(tr._vpRawPredDistV)) row['vp_raw_pred_dist_v'] = tr._vpRawPredDistV;
+      if (isFinite(tr._vpBlendGatePx)) row['vp_blend_gate_px'] = tr._vpBlendGatePx;
+      if (nPose) {
+        row['rot_pose_n_x'] = nPose.x; row['rot_pose_n_y'] = nPose.y; row['rot_pose_n_z'] = nPose.z;
+      }
+      if (nPrior) {
+        row['rot_prior_n_x'] = nPrior.x; row['rot_prior_n_y'] = nPrior.y; row['rot_prior_n_z'] = nPrior.z;
+      }
+    }
 
-    // Quad geometry: filter angles first, then use angle-change rate to gate
-    // how responsive the edge/heading/center filters are.
-    // Smoothing scales with marker size: small markers → heavier filtering.
-    const rawAngles = rawCorners ? _quadAngles(rawCorners) : null;
-    const rawGeom = rawCorners ? _quadGeometry(rawCorners) : null;
-    const arucoSize = rawCorners ? (_quadMarkerSize(rawCorners) || 100) : 100;
-    const REF_SIZE = 120;
-    const sizeFactor = Math.min(3, Math.max(0.3, arucoSize / REF_SIZE));
-
-    if (rawAngles && rawGeom) {
-      this._rawAngles = rawAngles;
-      const tSec = nowMs * 0.001;
-
-      // 1) Filter angles — smaller marker → lower cutoff → heavier smoothing
-      for (let i = 0; i < 4; i++) this._angleFilters[i].minCutoff = 0.3 * sizeFactor;
-      const fAngles = new Array(4);
-      let sum = 0;
+    if (rawCorners) {
       for (let i = 0; i < 4; i++) {
-        fAngles[i] = this._angleFilters[i].filter(rawAngles[i], tSec);
-        sum += fAngles[i];
+        row['rc' + i + '_x'] = rawCorners[i].x;
+        row['rc' + i + '_y'] = rawCorners[i].y;
       }
-      if (sum > 0) {
-        const scale = (2 * Math.PI) / sum;
-        for (let i = 0; i < 4; i++) fAngles[i] *= scale;
-      }
-
-      // 2) Measure motion: combine angle, size, and position changes.
-      //    All are scaled to degree-like units so they combine naturally.
-      const DEG = 180 / Math.PI;
-      let angleDelta = 0;
-      const prev = this._prevFilteredAngles;
-      if (prev) {
-        for (let i = 0; i < 4; i++) angleDelta += Math.abs(rawAngles[i] - prev[i]) * DEG;
-      }
-      this._prevFilteredAngles = rawAngles.slice();
-      this._filteredAngles = fAngles;
-
-      // Size change: ~2% ≈ 1° equivalent.
-      let sizeDelta = 0;
-      if (this._prevArucoSize > 0) {
-        sizeDelta = Math.abs(arucoSize - this._prevArucoSize) / this._prevArucoSize * 50;
-      }
-      this._prevArucoSize = arucoSize;
-
-      // Position change: pixel displacement relative to marker size → degree-like.
-      // 1px shift on a 100px marker ≈ 1% ≈ 0.5° equivalent.
-      let posDelta = 0;
-      if (this._prevRawCenter) {
-        const dx = rawGeom.cx - this._prevRawCenter.x;
-        const dy = rawGeom.cy - this._prevRawCenter.y;
-        posDelta = Math.hypot(dx, dy) / arucoSize * 50;
-      }
-      this._prevRawCenter = { x: rawGeom.cx, y: rawGeom.cy };
-
-      const motionDelta = angleDelta + sizeDelta + posDelta;
-      const alpha = motionDelta > this._smoothedMotionDelta ? 0.35 : 0.05;
-      this._smoothedMotionDelta = (1 - alpha) * this._smoothedMotionDelta + alpha * motionDelta;
-      const smoothDelta = this._smoothedMotionDelta;
-
-      // 3) Map smoothed motion → adaptive minCutoff for SHAPE filters
-      //    (angles, edges, heading). These control perspective stability.
-      //    Center gets a fixed high cutoff so position always tracks tightly.
-      const STATIC_CUTOFF = 0.20 * sizeFactor;
-      const MOVING_CUTOFF = 15.0 * sizeFactor;
-      const NOISE_FLOOR = 3.0 / sizeFactor;
-      const RAMP_DEG = 8.0;
-      const t01 = Math.min(1, Math.max(0, (smoothDelta - NOISE_FLOOR) / RAMP_DEG));
-      const shapeCutoff = STATIC_CUTOFF + t01 * (MOVING_CUTOFF - STATIC_CUTOFF);
-
-      for (let i = 0; i < 4; i++) this._edgeFilters[i].minCutoff = shapeCutoff;
-      this._headingFilter.minCutoff = shapeCutoff;
-      // Center always responsive: light smoothing to suppress sub-pixel noise,
-      // but fast enough to track any marker movement without visible lag.
-      const centerCutoff = 1.5 * sizeFactor;
-      this._centerFilters[0].minCutoff = centerCutoff;
-      this._centerFilters[1].minCutoff = centerCutoff;
-
-      // 4) Filter geometry with the adaptive cutoff
-      const fLengths = new Array(4);
-      for (let i = 0; i < 4; i++) {
-        fLengths[i] = this._edgeFilters[i].filter(rawGeom.lengths[i], tSec);
-      }
-      const fHeading = this._headingFilter.filterAngle(rawGeom.heading, tSec);
-      const fCx = this._centerFilters[0].filter(rawGeom.cx, tSec);
-      const fCy = this._centerFilters[1].filter(rawGeom.cy, tSec);
-
-      this._reconstructedQuad = _reconstructQuad(fAngles, fLengths, fHeading, rawGeom.sign, fCx, fCy);
-
-      for (let i = 0; i < 4; i++) {
-        row['a' + i + '_raw'] = rawAngles[i] * DEG;
-        row['a' + i + '_filt'] = fAngles[i] * DEG;
-        row['L' + i + '_raw'] = rawGeom.lengths[i];
-        row['L' + i + '_filt'] = fLengths[i];
-      }
-      row['heading_raw'] = rawGeom.heading * DEG;
-      row['heading_filt'] = fHeading * DEG;
-      row['cx_raw'] = rawGeom.cx;
-      row['cy_raw'] = rawGeom.cy;
-      row['cx_filt'] = fCx;
-      row['cy_filt'] = fCy;
-      row['angleDelta_deg'] = angleDelta;
-      row['sizeDelta'] = sizeDelta;
-      row['posDelta'] = posDelta;
-      row['motionDelta'] = motionDelta;
-      row['smoothDelta'] = smoothDelta;
-      row['shapeCutoff'] = shapeCutoff;
-      row['centerCutoff'] = centerCutoff;
-      row['sizeFactor'] = sizeFactor;
-
-      const rq = this._reconstructedQuad;
-      if (rq) {
-        for (let i = 0; i < 4; i++) {
-          row['rq' + i + '_x'] = rq[i].x;
-          row['rq' + i + '_y'] = rq[i].y;
-        }
-      }
-      if (rawCorners) {
-        for (let i = 0; i < 4; i++) {
-          row['rc' + i + '_x'] = rawCorners[i].x;
-          row['rc' + i + '_y'] = rawCorners[i].y;
-        }
-      }
-    } else {
-      this._rawAngles = null;
-      this._filteredAngles = null;
-      this._reconstructedQuad = null;
     }
 
     this._debugLogger.push(row);
+  }
+
+  _sampleGray(imageData, x, y) {
+    const w = imageData?.width || 0;
+    const h = imageData?.height || 0;
+    if (w <= 0 || h <= 0) return 0;
+    const d = imageData.data;
+    // Bilinear luminance sampling reduces quantization jitter on small markers.
+    const x0 = Math.max(0, Math.min(w - 1, Math.floor(x)));
+    const y0 = Math.max(0, Math.min(h - 1, Math.floor(y)));
+    const x1 = Math.max(0, Math.min(w - 1, x0 + 1));
+    const y1 = Math.max(0, Math.min(h - 1, y0 + 1));
+    const tx = Math.max(0, Math.min(1, x - x0));
+    const ty = Math.max(0, Math.min(1, y - y0));
+    const g = (xi, yi) => {
+      const idx = (yi * w + xi) * 4;
+      return 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+    };
+    const g00 = g(x0, y0);
+    const g10 = g(x1, y0);
+    const g01 = g(x0, y1);
+    const g11 = g(x1, y1);
+    const gx0 = g00 + (g10 - g00) * tx;
+    const gx1 = g01 + (g11 - g01) * tx;
+    return gx0 + (gx1 - gx0) * ty;
+  }
+
+  _fitLineTLS(points) {
+    if (!points || points.length < 2) return null;
+    let mx = 0;
+    let my = 0;
+    const n = points.length;
+    for (let i = 0; i < n; i++) {
+      mx += points[i].x;
+      my += points[i].y;
+    }
+    mx /= n;
+    my /= n;
+    let sxx = 0;
+    let sxy = 0;
+    let syy = 0;
+    for (let i = 0; i < n; i++) {
+      const dx = points[i].x - mx;
+      const dy = points[i].y - my;
+      sxx += dx * dx;
+      sxy += dx * dy;
+      syy += dy * dy;
+    }
+    const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    const vx = Math.cos(theta);
+    const vy = Math.sin(theta);
+    const a = -vy;
+    const b = vx;
+    const c = -(a * mx + b * my);
+    return { a, b, c };
+  }
+
+  _intersectLines(l1, l2) {
+    if (!l1 || !l2) return null;
+    const det = l1.a * l2.b - l2.a * l1.b;
+    if (Math.abs(det) < 1e-6) return null;
+    const x = (l1.b * l2.c - l2.b * l1.c) / det;
+    const y = (l2.a * l1.c - l1.a * l2.c) / det;
+    return { x, y };
+  }
+
+  _refineCornerSubPix(corner, imageData, cfg) {
+    if (!corner || !imageData) return corner;
+    const w = imageData.width || 0;
+    const h = imageData.height || 0;
+    if (w <= 2 || h <= 2) return corner;
+    const win = Math.max(1, Math.floor(cfg.subpixWin || 3));
+    const iters = Math.max(1, Math.floor(cfg.subpixIters || 6));
+    const eps = Math.max(1e-4, Number(cfg.subpixEps || 0.02));
+    const maxMovePx = Math.max(1, Number(cfg.maxMovePx || 4));
+    const origX = corner.x;
+    const origY = corner.y;
+    let cx = origX;
+    let cy = origY;
+
+    for (let iter = 0; iter < iters; iter++) {
+      let gxx = 0;
+      let gxy = 0;
+      let gyy = 0;
+      let bx = 0;
+      let by = 0;
+
+      for (let yy = -win; yy <= win; yy++) {
+        for (let xx = -win; xx <= win; xx++) {
+          const px = cx + xx;
+          const py = cy + yy;
+          if (px < 1 || py < 1 || px > w - 2 || py > h - 2) continue;
+          const ix = 0.5 * (this._sampleGray(imageData, px + 1, py) - this._sampleGray(imageData, px - 1, py));
+          const iy = 0.5 * (this._sampleGray(imageData, px, py + 1) - this._sampleGray(imageData, px, py - 1));
+          const grad2 = ix * ix + iy * iy;
+          if (grad2 < 1e-6) continue;
+          gxx += ix * ix;
+          gxy += ix * iy;
+          gyy += iy * iy;
+          bx += (ix * ix) * px + (ix * iy) * py;
+          by += (ix * iy) * px + (iy * iy) * py;
+        }
+      }
+
+      const det = gxx * gyy - gxy * gxy;
+      if (!isFinite(det) || Math.abs(det) < 1e-9) break;
+      const nx = (gyy * bx - gxy * by) / det;
+      const ny = (-gxy * bx + gxx * by) / det;
+      if (!isFinite(nx) || !isFinite(ny)) break;
+
+      const dx = nx - cx;
+      const dy = ny - cy;
+      cx = nx;
+      cy = ny;
+      if (dx * dx + dy * dy <= eps * eps) break;
+    }
+
+    const mdx = cx - origX;
+    const mdy = cy - origY;
+    const m = Math.hypot(mdx, mdy);
+    if (!isFinite(m) || m < 1e-9) return corner;
+    if (m > maxMovePx) {
+      const s = maxMovePx / m;
+      return { x: origX + mdx * s, y: origY + mdy * s };
+    }
+    return { x: cx, y: cy };
+  }
+
+  _refineQuadSubPix(corners, imageData) {
+    const cfg = this._cornerRefine || {};
+    if (!corners || corners.length !== 4 || !imageData) return corners;
+    const out = new Array(4);
+    for (let i = 0; i < 4; i++) {
+      out[i] = this._refineCornerSubPix(corners[i], imageData, cfg);
+    }
+    return out;
+  }
+
+  _refineQuadEdgeLines(corners, imageData) {
+    const cfg = this._cornerRefine || {};
+    if (!corners || corners.length !== 4 || !imageData) return corners;
+    const markerSize = _quadMarkerSize(corners) || 0;
+    const minSizePx = Math.max(0, cfg.minSizePx || 0);
+    if (markerSize < minSizePx) return corners;
+    const samples = Math.max(3, Math.floor(cfg.samples || 9));
+    const searchPxBase = Math.max(1, cfg.searchPx || 3);
+    const probePxBase = Math.max(0.5, cfg.probePx || 1.5);
+    const maxMovePx = Math.max(1, cfg.maxMovePx || 4);
+    const minEdgeScore = Math.max(0, cfg.minEdgeScore || 0);
+    // Keep sampling local when marker is small to avoid hopping to nearby edges.
+    const searchPx = Math.min(searchPxBase, Math.max(1, markerSize * 0.06));
+    const probePx = Math.min(probePxBase, Math.max(0.75, markerSize * 0.025));
+    const scanStep = (markerSize < 70) ? 0.25 : 0.5;
+    const edgeLines = new Array(4);
+    const center = _quadCenter(corners);
+    const edgeConf = new Array(4);
+
+    for (let i = 0; i < 4; i++) {
+      const p0 = corners[i];
+      const p1 = corners[(i + 1) % 4];
+      const dx = p1.x - p0.x;
+      const dy = p1.y - p0.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 2) return corners;
+      let nx = -dy / len;
+      let ny = dx / len;
+      // Keep a consistent normal orientation for every edge: n points inward.
+      // This lets us use signed contrast (outside - inside) and avoids
+      // hopping between opposite transitions on noisy frames.
+      const mx = (p0.x + p1.x) * 0.5;
+      const my = (p0.y + p1.y) * 0.5;
+      const toCx = center.x - mx;
+      const toCy = center.y - my;
+      if (nx * toCx + ny * toCy < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const pts = [];
+      let edgeScoreSum = 0;
+
+      for (let s = 1; s <= samples; s++) {
+        const t = s / (samples + 1);
+        const bx = p0.x + dx * t;
+        const by = p0.y + dy * t;
+        let bestScore = -1;
+        let bestX = bx;
+        let bestY = by;
+
+        for (let d = -searchPx; d <= searchPx; d += scanStep) {
+          const qx = bx + nx * d;
+          const qy = by + ny * d;
+          const inside = this._sampleGray(imageData, qx + nx * probePx, qy + ny * probePx);
+          const outside = this._sampleGray(imageData, qx - nx * probePx, qy - ny * probePx);
+          const score = outside - inside;
+          if (score > bestScore) {
+            bestScore = score;
+            bestX = qx;
+            bestY = qy;
+          }
+        }
+        pts.push({ x: bestX, y: bestY });
+        edgeScoreSum += Math.max(0, bestScore);
+      }
+      edgeLines[i] = this._fitLineTLS(pts);
+      if (!edgeLines[i]) return corners;
+      edgeConf[i] = edgeScoreSum / samples;
+    }
+
+    for (let i = 0; i < 4; i++) {
+      if (!isFinite(edgeConf[i]) || edgeConf[i] < minEdgeScore) return corners;
+    }
+
+    const refined = new Array(4);
+    for (let i = 0; i < 4; i++) {
+      const linePrev = edgeLines[(i + 3) % 4];
+      const lineCur = edgeLines[i];
+      const p = this._intersectLines(linePrev, lineCur);
+      if (!p || !isFinite(p.x) || !isFinite(p.y)) return corners;
+      const o = corners[i];
+      const mdx = p.x - o.x;
+      const mdy = p.y - o.y;
+      const m = Math.hypot(mdx, mdy);
+      if (m > maxMovePx && m > 1e-6) {
+        const s = maxMovePx / m;
+        refined[i] = { x: o.x + mdx * s, y: o.y + mdy * s };
+      } else {
+        refined[i] = p;
+      }
+    }
+    return refined;
+  }
+
+  _refineMarkers(markers, imageData) {
+    const cfg = this._cornerRefine || {};
+    if (!Array.isArray(markers) || markers.length === 0 || cfg.mode === 'none' || !imageData) {
+      return markers;
+    }
+    return markers.map((m) => {
+      if (!m || !Array.isArray(m.corners) || m.corners.length !== 4) return m;
+      const refinedCorners = (cfg.mode === 'subPix')
+        ? this._refineQuadSubPix(m.corners, imageData)
+        : this._refineQuadEdgeLines(m.corners, imageData);
+      if (!refinedCorners) return m;
+      return { ...m, corners: refinedCorners };
+    });
   }
 
   // Creates the MarkerTracker + board, wires up the detection callback.
@@ -1377,6 +1419,8 @@ export class ARP5Session {
       if (this.arProjection._focal) {
         this.arProjection._focal.continuousUpdate = !!this._continuousFovUpdate;
       }
+      const b = Number((this._config && this._config.priorRotationBlend) ?? 0);
+      this.arProjection._priorRotationBlend = Math.max(0, Math.min(1, isFinite(b) ? b : 0));
 
       const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
@@ -1389,9 +1433,10 @@ export class ARP5Session {
         useVideoFrameCallback: this._trackerTuning.useVideoFrameCallback,
         onMarkersDetected: (markers, imageData) => {
           const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-          this.markerData = { markers, count: markers.length };
-          if (this.board && markers) {
-            this.board.update(markers);
+          const refinedMarkers = this._refineMarkers(markers, imageData);
+          this.markerData = { markers: refinedMarkers, count: refinedMarkers.length };
+          if (this.board && refinedMarkers) {
+            this.board.update(refinedMarkers);
           }
 
           // Track last time a real ArUco of sufficient size was detected
@@ -1403,8 +1448,8 @@ export class ARP5Session {
             }
           }
 
-          // Feed debug graph + logger with RAW data
-          this._pushDebugSample(nowMs, markers);
+          // Feed debug graph + logger with currently selected marker corners.
+          this._pushDebugSample(nowMs, refinedMarkers);
 
           this._blobFallbackTick(imageData, nowMs);
           // imageData (3.7MB) goes out of scope here and can be GC'd immediately.
@@ -1565,6 +1610,15 @@ export class ARP5Session {
 
     // Return cached result if inputs haven't changed (avoids allocations on every frame).
     const vc = this._viewCache;
+    // During scene init/calibration, keep view transform stable even if reported
+    // video dimensions settle over the first few frames (prevents visible jumps).
+    const si = this._sceneInit;
+    if (si && si.enabled && !si.ready && vc
+        && vc.pw === pw && vc.ph === ph
+        && vc.tw === trackerSize.width && vc.th === trackerSize.height
+        && vc.fit === this.cameraFit && vc.z === z) {
+      return vc.result;
+    }
     if (vc && vc.vw === vw && vc.vh === vh && vc.pw === pw && vc.ph === ph
         && vc.tw === trackerSize.width && vc.th === trackerSize.height
         && vc.fit === this.cameraFit && vc.z === z) {
@@ -1714,9 +1768,11 @@ export class ARP5Session {
       return null;
     }
 
-    let corners = this.board.boardCorners;
-    if (corners && corners.length === 4 && corners.every(c => c)) {
-      this._lastValidCorners = corners.map(c => ({ x: c.x, y: c.y }));
+    const liveCorners = this.board.boardCorners;
+    const hasLiveCorners = !!(liveCorners && liveCorners.length === 4 && liveCorners.every(c => c));
+    let corners = liveCorners;
+    if (hasLiveCorners) {
+      this._lastValidCorners = liveCorners.map(c => ({ x: c.x, y: c.y }));
     } else {
       corners = this._lastValidCorners;
     }
@@ -1730,7 +1786,11 @@ export class ARP5Session {
       const minDim = Math.max(1, Math.min(procSize.width || 1, procSize.height || 1));
       const markerSizePx = _quadMarkerSize(corners) || 0;
       const frac = markerSizePx / minDim;
-      const arucoVisible = (this.board.visibleMarkerCount === 1); // blob fallback sets 0
+      // Grace period avoids init-state flicker from single-frame detector dropouts.
+      const liveVisible = (this.board.visibleMarkerCount === 1); // blob fallback sets 0
+      const graceMs = 140;
+      const recentlySeen = (dt.lastSeenMs > 0) && ((nowMs - dt.lastSeenMs) <= graceMs);
+      const arucoVisible = liveVisible || (recentlySeen && !hasLiveCorners);
 
       if (!si.ready) {
         const alreadyCalibrating = (si.state === 'calibrating' && si.t0 != null);
@@ -1783,14 +1843,7 @@ export class ARP5Session {
     const { scaleX, scaleY, offsetX, offsetY } = this._view;
     const scaledCorners = corners.map(c => ({ x: c.x * scaleX + offsetX, y: c.y * scaleY + offsetY }));
 
-    // When a smoothed reconstructed quad is available, use it as the primary
-    // corners for the homography so the entire pose (not just focal length) is stable.
-    const rq = this._reconstructedQuad;
-    const poseCorners = (rq && rq.length === 4)
-      ? rq.map(c => ({ x: c.x * scaleX + offsetX, y: c.y * scaleY + offsetY }))
-      : scaledCorners;
-
-    if (!this.arProjection.update(poseCorners)) return null;
+    if (!this.arProjection.update(scaledCorners)) return null;
 
     const target = this._useMainWebGL ? p : this.arGraphics;
     if (!target) return null;

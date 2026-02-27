@@ -10,20 +10,19 @@ export class MarkerTracker {
     if (!AR || !AR.Detector) {
       throw new Error('Failed to load js-aruco2. AR.Detector not available.');
     }
-    
+
     // Register dictionary (optionally limited to specific marker IDs for speed)
     const markerIds = options.markerIds || null;
     const dictionary = registerDictionary(AR, markerIds);
     this._idMap = markerIds ? AR.DICTIONARIES['ARUCO_4X4_CUSTOM']._idMap : null;
-
     const maxHammingDistance = options.maxHammingDistance || 3;
-    
+
     try {
       this.detector = new AR.Detector({
         dictionaryName: dictionary,
-        maxHammingDistance: maxHammingDistance
+        maxHammingDistance
       });
-      
+
       if (markerIds) {
         console.log(`Using custom dictionary with ${markerIds.length} markers: [${markerIds.join(', ')}]`);
       }
