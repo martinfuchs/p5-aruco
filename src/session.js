@@ -71,6 +71,7 @@ export class ARP5Session {
 
     // Rendering defaults (overridden by _applyConfig)
     this.outputRotation = 0;
+    this.fixedFovDeg = null;
     this.videoBackground = 'canvas'; // 'canvas' | 'none'
     this.renderFps = null;
     this._useMainWebGL = false;
@@ -301,6 +302,10 @@ export class ARP5Session {
     this.portraitOnly = viewCfg.portraitOnly ?? options.portraitOnly ?? false;
     this.lockOrientation = viewCfg.lockOrientation || options.lockOrientation || null; // e.g. 'portrait'
     this.mirrorDisplay = !!(viewCfg.mirrorDisplay ?? options.mirrorDisplay ?? this.mirrorDisplay ?? false);
+    const fixedFovRaw = viewCfg.fixedFovDeg ?? options.fixedFovDeg ?? this.fixedFovDeg;
+    this.fixedFovDeg = (typeof fixedFovRaw === 'number' && isFinite(fixedFovRaw) && fixedFovRaw > 5 && fixedFovRaw < 175)
+      ? fixedFovRaw
+      : null;
     const outRot = viewCfg.outputRotation ?? options.outputRotation ?? 0;
     this.outputRotation = (typeof outRot === 'number' && isFinite(outRot)) ? outRot : 0;
     this._applyCanvasCssRotation();
@@ -411,6 +416,14 @@ export class ARP5Session {
       }
     }
 
+    // Fixed FOV mode does not require focal learning; skip init/calibration UI and gating.
+    if (this._sceneInit && typeof this.fixedFovDeg === 'number' && isFinite(this.fixedFovDeg)) {
+      this._sceneInit.enabled = false;
+      this._sceneInit.ready = true;
+      this._sceneInit.state = 'disabled';
+      this._sceneInit.t0 = null;
+    }
+
     // FOV update mode: when false (default), FOV locks after initial samples.
     // When true, FOV keeps slowly updating after lock (with deadband + cooldown).
     this._continuousFovUpdate = !!(options.continuousFovUpdate ?? this._continuousFovUpdate ?? false);
@@ -420,6 +433,7 @@ export class ARP5Session {
     if (this.arProjection) {
       const b = Number(options.priorRotationBlend ?? 0);
       this.arProjection._priorRotationBlend = Math.max(0, Math.min(1, isFinite(b) ? b : 0));
+      this.arProjection.setFixedFovDeg(this.fixedFovDeg);
     }
 
     this.showDebug = options.showDebug ?? true;
@@ -1527,6 +1541,7 @@ export class ARP5Session {
       if (!this.arProjection) {
         this.arProjection = new ARProjection();
       }
+      this.arProjection.setFixedFovDeg(this.fixedFovDeg);
       if (this.arProjection._focal) {
         this.arProjection._focal.continuousUpdate = !!this._continuousFovUpdate;
       }
@@ -1882,6 +1897,12 @@ export class ARP5Session {
     const si = this._sceneInit;
     let learnFocal = true;
     if (si && si.enabled) {
+      if (typeof this.fixedFovDeg === 'number' && isFinite(this.fixedFovDeg)) {
+        si.ready = true;
+        si.state = 'ready';
+        si.t0 = null;
+        learnFocal = false;
+      } else {
       const procSize = this.tracker ? this.tracker.getCanvasSize() : { width: this.processWidth, height: this.processHeight };
       const minDim = Math.max(1, Math.min(procSize.width || 1, procSize.height || 1));
       const markerSizePx = _quadMarkerSize(corners) || 0;
@@ -1937,6 +1958,7 @@ export class ARP5Session {
       } else {
         si.state = 'ready';
         learnFocal = false;
+      }
       }
     }
 

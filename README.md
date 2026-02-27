@@ -69,6 +69,7 @@ After `beginARScene()`:
 ar = initAR({
   videoBackground: 'canvas',     // 'canvas' | 'none'
   cameraFit: 'cover',           // 'cover' | 'contain'
+  fixedFovDeg: 60,              // fixed vertical camera FOV in degrees (default: 60)
   mirrorDisplay: false,         // mirror final output only (detection stays unmirrored)
   fullscreenOnTap: true,        // auto fullscreen on mobile tap
   showDebug: false,
@@ -98,10 +99,10 @@ ar.setDetectionConfig({ singleMarkerId: 42 });
 ar.setViewConfig({ cameraFit: 'contain', zoom: 1.2 });
 ```
 
-Mirroring note:
+FOV note:
 
-- Use `mirrorDisplay: true` (or `setViewConfig({ mirrorDisplay: true })`) to mirror the visible output.
-- ArUco detection always runs on the raw, unmirrored frame for stable corner/pose estimation.
+- By default, the library uses a fixed vertical FOV of `60°` (`fixedFovDeg: 50`) for stable perspective.
+- Set `fixedFovDeg: null` to re-enable VP-based focal learning/calibration.
 
 ## Development Quick Start
 
@@ -163,18 +164,6 @@ Open https://localhost:5173 — point the camera at an ArUco 4×4 marker (ID 42 
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### Scene Initialization States
-
-Before AR rendering begins, the library optionally walks through a calibration sequence to learn the camera's focal length from close-up marker views:
-
-| State | Description |
-|---|---|
-| `waiting_marker` | No marker visible yet — prompting user to show marker |
-| `move_closer` | Marker detected but too small — user needs to bring it closer |
-| `calibrating` | Marker is close enough — collecting VP samples to estimate focal length |
-| `ready` | Focal length locked — AR scene renders normally |
-
-The calibration takes ~1 second once the marker fills enough of the frame. After that, the focal estimate is locked and the full pipeline runs every frame.
 
 ## HTTPS for Mobile
 

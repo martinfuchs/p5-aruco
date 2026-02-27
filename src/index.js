@@ -26,6 +26,7 @@ import { ARP5Session } from './session.js';
 const DEFAULT_OPTIONS = {
   cameraFit: 'cover',
   viewZoom: 1.0,
+  fixedFovDeg: 50,
   mirrorDisplay: false,
   outputRotation: 0,
   videoBackground: 'canvas',

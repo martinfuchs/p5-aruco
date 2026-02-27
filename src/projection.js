@@ -56,7 +56,18 @@ export class ARProjection {
       vpGateScale: 0.6 // + markerSize * scale
     };
     this._priorRotationBlend = 0.0; // 0..1 blend final pose rotation toward prior
+    this._fixedFovDeg = null; // when set, bypass VP focal estimation/learning
 
+  }
+
+  setFixedFovDeg(deg) {
+    if (typeof deg === 'number' && isFinite(deg) && deg > 5 && deg < 175) {
+      this._fixedFovDeg = deg;
+      this._focal.locked = true;
+      return;
+    }
+    this._fixedFovDeg = null;
+    this._focal.locked = false;
   }
 
   // Resets focal length learning state.
@@ -277,7 +288,13 @@ export class ARProjection {
     // First, derive a rotation prior from current corners and previous focal.
     const H = this._computeHomography(_MARKER_SRC_PLANE, [tl, tr, br, bl]);
     if (!H) return false;
-    const fPrior = (this._focal.value != null && isFinite(this._focal.value))
+    const hasFixedFov = (typeof this._fixedFovDeg === 'number' && isFinite(this._fixedFovDeg));
+    const fFixed = hasFixedFov
+      ? (g.height / (2 * Math.tan((this._fixedFovDeg * Math.PI / 180) * 0.5)))
+      : null;
+    const fPrior = (fFixed != null && isFinite(fFixed) && fFixed > 0)
+      ? fFixed
+      : (this._focal.value != null && isFinite(this._focal.value))
       ? this._focal.value
       : (g.height * 0.866);
     const posePrior = this._poseFromHomography(H, fPrior, cx, cy);
@@ -317,7 +334,10 @@ export class ARProjection {
 
     let f = null;
     let fValid = false;
-    if (vpHoriz && vpVert) {
+    if (hasFixedFov && fFixed != null && isFinite(fFixed) && fFixed > 0) {
+      f = fFixed;
+      fValid = true;
+    } else if (vpHoriz && vpVert) {
       const vx1 = vpHoriz.x - cx;
       const vy1 = vpHoriz.y - cy;
       const vx2 = vpVert.x - cx;
@@ -337,7 +357,11 @@ export class ARProjection {
     const fClamped = Math.max(minF, Math.min(maxF, f));
     const foc = this._focal;
 
-    if (learnFocal && fValid) {
+    if (hasFixedFov) {
+      foc.value = fClamped;
+      foc.locked = true;
+      foc.samples.length = 0;
+    } else if (learnFocal && fValid) {
       if (!foc.locked) {
         // Collecting initial samples — lock once we have enough
         foc.samples.push(fClamped);

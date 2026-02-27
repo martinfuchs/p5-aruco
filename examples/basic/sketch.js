@@ -13,7 +13,7 @@ function setup() {
     videoBackground: 'canvas',
     showDebug: true,
     showVersion: true,
-    mirrorDisplay: true,
+    mirrorDisplay: false,
     cornerRefine: {
       mode: 'subPix',
       subpixWin: 7,      // bigger search window (default is small)
