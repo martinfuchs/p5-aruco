@@ -98,6 +98,20 @@ export class ARP5Session {
     this._debugGraph.addSeries('blob', [255, 140, 0, 220]);
     this._debugGraph.addSeries('fov', [180, 120, 255, 200]);
     this._debugLogger = new DebugLogger();
+    this._debugMetrics = {
+      markerSizePx: NaN,
+      detector: { contours: 0, candidates: 0, rejected: 0, markers: 0 },
+      pose: {
+        prevCenter: null,
+        prevMarkerSize: null,
+        deltasNorm: [],
+        deltasPx: [],
+        jitterNorm: NaN,
+        jitterPx: NaN
+      },
+      consoleEveryMs: 1000,
+      lastConsoleMs: 0
+    };
 
     // Graphics buffers
     this.arGraphics = null;
@@ -227,6 +241,7 @@ export class ARP5Session {
 
       const deg = ((Number(this.outputRotation) % 360) + 360) % 360;
       const rot = (deg === 90 || deg === 180 || deg === 270) ? deg : 0;
+      const sx = this.mirrorDisplay ? -1 : 1;
 
       el.style.position = 'fixed';
       el.style.left = '50%';
@@ -245,7 +260,7 @@ export class ARP5Session {
         el.style.width = `${cw}px`;
         el.style.height = `${ch}px`;
       }
-      el.style.transform = `translate(-50%, -50%) rotate(${rot}deg)`;
+      el.style.transform = `translate(-50%, -50%) scaleX(${sx}) rotate(${rot}deg)`;
     } catch {}
   }
 
@@ -285,6 +300,7 @@ export class ARP5Session {
     this.preferPortrait = viewCfg.preferPortrait ?? options.preferPortrait ?? false;
     this.portraitOnly = viewCfg.portraitOnly ?? options.portraitOnly ?? false;
     this.lockOrientation = viewCfg.lockOrientation || options.lockOrientation || null; // e.g. 'portrait'
+    this.mirrorDisplay = !!(viewCfg.mirrorDisplay ?? options.mirrorDisplay ?? this.mirrorDisplay ?? false);
     const outRot = viewCfg.outputRotation ?? options.outputRotation ?? 0;
     this.outputRotation = (typeof outRot === 'number' && isFinite(outRot)) ? outRot : 0;
     this._applyCanvasCssRotation();
@@ -1032,7 +1048,8 @@ export class ARP5Session {
       captureRequest: this._lastCaptureRequest,
       processSize: procSize,
       sceneInit: this._sceneInit ? { enabled: this._sceneInit.enabled, state: this._sceneInit.state, ready: this._sceneInit.ready } : null,
-      showAR: this.showAR
+      showAR: this.showAR,
+      debugMetrics: this._debugMetrics
     });
 
     if (this.errorMsg) {
@@ -1089,6 +1106,8 @@ export class ARP5Session {
       vp_blend_gate_px: NaN,
       rot_pose_n_x: NaN, rot_pose_n_y: NaN, rot_pose_n_z: NaN,
       rot_prior_n_x: NaN, rot_prior_n_y: NaN, rot_prior_n_z: NaN,
+      det_contours: NaN, det_candidates: NaN, det_rejected: NaN,
+      marker_px: NaN, pose_jitter_norm: NaN, pose_jitter_px: NaN,
     };
     if (rawCorners) {
       for (let i = 0; i < 4; i++) {
@@ -1152,7 +1171,99 @@ export class ARP5Session {
       }
     }
 
+    const dm = this._debugMetrics || null;
+    if (dm && dm.detector) {
+      if (isFinite(dm.detector.contours)) row.det_contours = dm.detector.contours;
+      if (isFinite(dm.detector.candidates)) row.det_candidates = dm.detector.candidates;
+      if (isFinite(dm.detector.rejected)) row.det_rejected = dm.detector.rejected;
+    }
+    if (dm && isFinite(dm.markerSizePx)) row.marker_px = dm.markerSizePx;
+    if (dm && dm.pose) {
+      if (isFinite(dm.pose.jitterNorm)) row.pose_jitter_norm = dm.pose.jitterNorm;
+      if (isFinite(dm.pose.jitterPx)) row.pose_jitter_px = dm.pose.jitterPx;
+    }
+
     this._debugLogger.push(row);
+  }
+
+  _updateDebugMetrics(nowMs, markers) {
+    const dm = this._debugMetrics;
+    if (!dm) return;
+
+    const detector = this.tracker?.detector;
+    const contours = detector?.contours?.length || 0;
+    const candidates = detector?.candidates?.length || 0;
+    const markerCount = Array.isArray(markers) ? markers.length : 0;
+    dm.detector.contours = contours;
+    dm.detector.candidates = candidates;
+    dm.detector.markers = markerCount;
+    dm.detector.rejected = Math.max(0, candidates - markerCount);
+
+    let markerSizePx = NaN;
+    if (this.board && this.board.boardCorners && this.board.boardCorners.length === 4) {
+      markerSizePx = _quadMarkerSize(this.board.boardCorners);
+    } else if (markerCount > 0 && markers[0]?.corners?.length === 4) {
+      markerSizePx = _quadMarkerSize(markers[0].corners);
+    }
+    dm.markerSizePx = isFinite(markerSizePx) ? markerSizePx : NaN;
+
+    const transform = this._lastTransform
+      || (this.arProjection && this.arProjection.getLastAppliedTransform && this.arProjection.getLastAppliedTransform())
+      || null;
+    const pose = dm.pose;
+    if (!pose || !transform || !transform.center) return;
+
+    const center = transform.center;
+    const size = isFinite(transform.markerSize) && transform.markerSize > 0 ? transform.markerSize : dm.markerSizePx;
+    if (!pose.prevCenter || !isFinite(size) || size <= 0) {
+      pose.prevCenter = { x: center.x, y: center.y };
+      pose.prevMarkerSize = size;
+      return;
+    }
+
+    const dx = center.x - pose.prevCenter.x;
+    const dy = center.y - pose.prevCenter.y;
+    const deltaPx = Math.hypot(dx, dy);
+    const deltaNorm = deltaPx / size;
+    pose.prevCenter = { x: center.x, y: center.y };
+    pose.prevMarkerSize = size;
+
+    if (!isFinite(deltaPx) || !isFinite(deltaNorm)) return;
+
+    const maxSamples = 45;
+    pose.deltasNorm.push(deltaNorm);
+    pose.deltasPx.push(deltaPx);
+    if (pose.deltasNorm.length > maxSamples) pose.deltasNorm.splice(0, pose.deltasNorm.length - maxSamples);
+    if (pose.deltasPx.length > maxSamples) pose.deltasPx.splice(0, pose.deltasPx.length - maxSamples);
+
+    const stddev = (arr) => {
+      if (!arr || arr.length < 2) return NaN;
+      const mean = arr.reduce((sum, v) => sum + v, 0) / arr.length;
+      const variance = arr.reduce((sum, v) => {
+        const d = v - mean;
+        return sum + d * d;
+      }, 0) / (arr.length - 1);
+      return Math.sqrt(Math.max(0, variance));
+    };
+    pose.jitterNorm = stddev(pose.deltasNorm);
+    pose.jitterPx = stddev(pose.deltasPx);
+
+    if (this.showDebug && (nowMs - dm.lastConsoleMs) >= dm.consoleEveryMs) {
+      dm.lastConsoleMs = nowMs;
+      const mpx = isFinite(dm.markerSizePx) ? dm.markerSizePx.toFixed(1) : 'n/a';
+      const jn = isFinite(pose.jitterNorm) ? pose.jitterNorm.toFixed(4) : 'n/a';
+      const jp = isFinite(pose.jitterPx) ? pose.jitterPx.toFixed(2) : 'n/a';
+      console.debug(
+        '[p5.aruco debug] det cands=%d contours=%d rejected=%d markers=%d markerPx=%s jitterNorm=%s jitterPx=%s',
+        dm.detector.candidates,
+        dm.detector.contours,
+        dm.detector.rejected,
+        dm.detector.markers,
+        mpx,
+        jn,
+        jp
+      );
+    }
   }
 
   _sampleGray(imageData, x, y) {
@@ -1422,13 +1533,10 @@ export class ARP5Session {
       const b = Number((this._config && this._config.priorRotationBlend) ?? 0);
       this.arProjection._priorRotationBlend = Math.max(0, Math.min(1, isFinite(b) ? b : 0));
 
-      const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-
       this.tracker = new MarkerTracker({
         markerIds: MARKER_IDS,
         processWidth: this.processWidth,
         processHeight: this.processHeight,
-        mirror: !isMobile,
         maxHammingDistance: this._trackerTuning.maxHammingDistance,
         useVideoFrameCallback: this._trackerTuning.useVideoFrameCallback,
         onMarkersDetected: (markers, imageData) => {
@@ -1438,6 +1546,7 @@ export class ARP5Session {
           if (this.board && refinedMarkers) {
             this.board.update(refinedMarkers);
           }
+          this._updateDebugMetrics(nowMs, refinedMarkers);
 
           // Track last time a real ArUco of sufficient size was detected
           const dt = this._detectionTimeout;
@@ -1485,8 +1594,7 @@ export class ARP5Session {
 
   // Updates blob fallback tracking: detect distinctive feature near marker,
   // translate quad if ArUco is lost.
-  // imageData is in pre-mirror orientation; marker corners are already mirrored.
-  // We un-mirror before searching, then re-mirror the results.
+  // imageData and board corners share the same (unmirrored) tracker space.
   _blobFallbackTick(imageData, nowMs) {
     const bf = this._blobFallback;
     if (!bf) return;
@@ -1495,10 +1603,6 @@ export class ARP5Session {
     if (!bf.enabled) return;
     if (!this.board || typeof this.board.markerId !== 'number') return;
     if (!imageData) return;
-
-    const iw = imageData.width;
-    const mirrored = !!(this.tracker && this.tracker.mirror);
-    const mx  = (pt) => mirrored ? { x: iw - pt.x, y: pt.y } : pt;
 
     const arucoQuad =
       (this.board && this.board.isVisible && this.board.boardCorners && this.board.boardCorners.length === 4)
@@ -1520,8 +1624,8 @@ export class ARP5Session {
       const learnIntervalMs = 100;
       if (bf.lastBlobPos && (nowMs - bf.lastBlobMs) < learnIntervalMs) return;
 
-      const searchImg = mx(center);
-      const expectedImg = bf.lastBlobPos ? mx(bf.lastBlobPos) : null;
+      const searchImg = center;
+      const expectedImg = bf.lastBlobPos ? bf.lastBlobPos : null;
       const searchRadius = bf.radiusScale * size;
       const blob = _findDarkBlobInCircle(
         imageData, searchImg, searchRadius,
@@ -1529,15 +1633,13 @@ export class ARP5Session {
       );
 
       if (blob) {
-        const blobScreen = mx(blob);
-        const contourScreen = blob.contour ? blob.contour.map(mx) : null;
-        bf.lastBlobPos = { x: blobScreen.x, y: blobScreen.y };
+        bf.lastBlobPos = { x: blob.x, y: blob.y };
         bf.lastBlobMs = nowMs;
-        bf.offset = { x: center.x - blobScreen.x, y: center.y - blobScreen.y };
+        bf.offset = { x: center.x - blob.x, y: center.y - blob.y };
         bf.debug = {
           searchCenter: center, searchRadius,
-          blobPos: { x: blobScreen.x, y: blobScreen.y },
-          contour: contourScreen, area: blob.area, usedFallback: false
+          blobPos: { x: blob.x, y: blob.y },
+          contour: blob.contour || null, area: blob.area, usedFallback: false
         };
       } else {
         bf.debug = {
@@ -1555,8 +1657,8 @@ export class ARP5Session {
       ? { x: bf.lastBlobPos.x, y: bf.lastBlobPos.y }
       : { x: bf.lastArucoCenter.x - bf.offset.x, y: bf.lastArucoCenter.y - bf.offset.y };
 
-    const searchImg = mx(expectedBlob);
-    const expectedImg = mx(expectedBlob);
+    const searchImg = expectedBlob;
+    const expectedImg = expectedBlob;
     const searchRadius = bf.radiusScale * bf.lastMarkerSize;
     const blob = _findDarkBlobInCircle(
       imageData, searchImg, searchRadius,
@@ -1571,12 +1673,10 @@ export class ARP5Session {
       return;
     }
 
-    const blobScreen = mx(blob);
-    const contourScreen = blob.contour ? blob.contour.map(mx) : null;
-    bf.lastBlobPos = { x: blobScreen.x, y: blobScreen.y };
+    bf.lastBlobPos = { x: blob.x, y: blob.y };
     bf.lastBlobMs = nowMs;
 
-    const estimatedCenter = { x: blobScreen.x + bf.offset.x, y: blobScreen.y + bf.offset.y };
+    const estimatedCenter = { x: blob.x + bf.offset.x, y: blob.y + bf.offset.y };
     const dx = estimatedCenter.x - bf.lastArucoCenter.x;
     const dy = estimatedCenter.y - bf.lastArucoCenter.y;
 
@@ -1588,8 +1688,8 @@ export class ARP5Session {
     bf.usingFallback = true;
     bf.debug = {
       searchCenter: expectedBlob, searchRadius,
-      blobPos: { x: blobScreen.x, y: blobScreen.y },
-      contour: contourScreen, area: blob.area, usedFallback: true
+      blobPos: { x: blob.x, y: blob.y },
+      contour: blob.contour || null, area: blob.area, usedFallback: true
     };
   }
 

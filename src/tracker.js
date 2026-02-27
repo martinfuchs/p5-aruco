@@ -43,7 +43,6 @@ export class MarkerTracker {
     this.processHeight = options.processHeight || 720;
     this._squareProcess = (this.processWidth === this.processHeight);
     this._useVideoFrameCallback = options.useVideoFrameCallback ?? true;
-    this.mirror = options.mirror ?? false;
     this.onMarkersDetected = options.onMarkersDetected || null;
     this._aspectInitialized = false;
   }
@@ -154,21 +153,6 @@ export class MarkerTracker {
     } catch (err) {
       console.error('Marker detection error:', err);
       markers = [];
-    }
-
-    if (this.mirror) {
-      const cw = this.canvas.width;
-      for (const m of markers) {
-        if (m.corners) {
-          for (const c of m.corners) c.x = cw - c.x;
-          m.corners.reverse();
-        }
-      }
-      const ctx = this.context;
-      ctx.save();
-      ctx.scale(-1, 1);
-      ctx.drawImage(this.canvas, -cw, 0);
-      ctx.restore();
     }
 
     if (this.onMarkersDetected) {

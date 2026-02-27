@@ -13,6 +13,15 @@ function setup() {
     videoBackground: 'canvas',
     showDebug: true,
     showVersion: true,
+    mirrorDisplay: true,
+    cornerRefine: {
+      mode: 'subPix',
+      subpixWin: 7,      // bigger search window (default is small)
+      subpixIters: 12,   // more convergence steps
+      subpixEps: 0.01,   // tighter convergence threshold
+      maxMovePx: 7,      // allow refinement to move farther if needed
+      minSizePx: 18      // only refine when marker big enough
+    },
     detectionConfig: {
       singleMarker: true,
       singleMarkerId: 42,

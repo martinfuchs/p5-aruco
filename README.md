@@ -69,6 +69,7 @@ After `beginARScene()`:
 ar = initAR({
   videoBackground: 'canvas',     // 'canvas' | 'none'
   cameraFit: 'cover',           // 'cover' | 'contain'
+  mirrorDisplay: false,         // mirror final output only (detection stays unmirrored)
   fullscreenOnTap: true,        // auto fullscreen on mobile tap
   showDebug: false,
   showVersion: false,            // version label in bottom-right
@@ -96,6 +97,11 @@ Runtime updates:
 ar.setDetectionConfig({ singleMarkerId: 42 });
 ar.setViewConfig({ cameraFit: 'contain', zoom: 1.2 });
 ```
+
+Mirroring note:
+
+- Use `mirrorDisplay: true` (or `setViewConfig({ mirrorDisplay: true })`) to mirror the visible output.
+- ArUco detection always runs on the raw, unmirrored frame for stable corner/pose estimation.
 
 ## Development Quick Start
 

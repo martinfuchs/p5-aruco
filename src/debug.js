@@ -311,7 +311,8 @@ export class DebugDraw {
       videoSize = { width: 0, height: 0 },
       captureRequest = null,
       processSize = { width: 0, height: 0 },
-      sceneInit = null
+      sceneInit = null,
+      debugMetrics = null
     } = options;
 
     const textX = x; // x = right edge of the overlay block
@@ -374,6 +375,39 @@ export class DebugDraw {
 
     const markerCount = markerData?.markers?.length || 0;
     drawLine('Markers: ' + markerCount + ' detected', [255, 255, 255]);
+
+    const markerSizePx = debugMetrics && isFinite(debugMetrics.markerSizePx)
+      ? debugMetrics.markerSizePx
+      : null;
+    drawLine(
+      'Marker px: ' + (markerSizePx != null ? markerSizePx.toFixed(1) : 'n/a'),
+      markerSizePx != null ? [180, 255, 180] : [200, 200, 200]
+    );
+
+    const detector = debugMetrics?.detector || null;
+    const candidateCount = detector && isFinite(detector.candidates) ? detector.candidates : null;
+    const contourCount = detector && isFinite(detector.contours) ? detector.contours : null;
+    const rejectedCount = detector && isFinite(detector.rejected) ? detector.rejected : null;
+    drawLine(
+      'Det: ' + (
+        candidateCount != null && contourCount != null && rejectedCount != null
+          ? `cand ${candidateCount} / cont ${contourCount} / rej ${rejectedCount}`
+          : 'n/a'
+      ),
+      [255, 255, 255]
+    );
+
+    const pose = debugMetrics?.pose || null;
+    const poseJitterNorm = pose && isFinite(pose.jitterNorm) ? pose.jitterNorm : null;
+    const poseJitterPx = pose && isFinite(pose.jitterPx) ? pose.jitterPx : null;
+    drawLine(
+      'Pose jitter: ' + (
+        poseJitterNorm != null && poseJitterPx != null
+          ? `${poseJitterNorm.toFixed(4)} (${poseJitterPx.toFixed(2)}px)`
+          : 'n/a'
+      ),
+      poseJitterNorm != null ? [255, 220, 120] : [200, 200, 200]
+    );
     
     const ids = board && typeof board.getMarkerIds === 'function' ? board.getMarkerIds() : null;
     const idText = ids && ids.length ? ids.join(', ') : 'n/a';
